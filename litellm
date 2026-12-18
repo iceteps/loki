@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Start/stop the cloud-consult proxy (Venice, via LiteLLM). Loopback :4000 only; run create-litellm first.
+# The proxy being UP does not send anything to Venice: only a deliberate venice-tee chat/run does.
+set -euo pipefail
+url=http://127.0.0.1:4000
+
+action=${1:-start}
+case "$action" in
+  start)
+    podman container exists litellm || { echo "litellm: not created; run ./create-litellm first" >&2; exit 1; }
+    podman start litellm >/dev/null
+    for ((i = 0; i < 60; i++)); do
+      if curl -fsS --max-time 2 "$url/health/liveliness" >/dev/null 2>&1; then
+        echo "litellm (Venice consult): $url"
+        exit 0
+      fi
+      sleep 1
+    done
+    echo "litellm: not healthy after 60 s; see: podman logs --tail 50 litellm" >&2
+    exit 1
+    ;;
+  stop)
+    podman stop litellm >/dev/null 2>&1 || true
+    echo "litellm stopped"
+    ;;
+  status)
+    echo "litellm: $(podman inspect litellm --format '{{.State.Status}}' 2>/dev/null || echo absent)"
+    ;;
+  *)
+    echo "Usage: litellm [start | stop | status]" >&2
+    exit 2
+    ;;
+esac

@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Idempotent, resumable download of the pinned Kali cloud image. Run from a transient unit; DONE marks success.
+set -euo pipefail
+name=kali-linux-2026.3-cloud-genericcloud-amd64.tar.xz
+sha=087a9c43b6082b0a6aae666debe26c9edf6e3960a90952fc94720e755d628e58
+dir="$HOME/.local/share/kali-vm/image"
+mkdir -p "$dir"
+# DONE holds the checksum, so changing the pin above fetches the new image in place of the old.
+[[ $(cat "$dir/DONE" 2>/dev/null) == "$sha" ]] && exit 0
+if [[ -e $dir/$name ]] && echo "$sha  $dir/$name" | sha256sum -c --status -; then
+  echo "$sha" >"$dir/DONE"
+  exit 0
+fi
+find "$dir" -mindepth 1 -maxdepth 1 ! -name "$name" -delete
+rm -f "$dir/DONE"
+until curl -fL -C - --retry 5 --retry-all-errors -o "$dir/$name" "https://kali.download/cloud-images/kali-2026.3/$name"; do
+  sleep 30
+done
+echo "$sha  $dir/$name" | sha256sum -c -
+echo "$sha" >"$dir/DONE"

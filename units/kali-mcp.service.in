@@ -1,0 +1,12 @@
+# The Kali tool server as a user unit. ./onboard fills in @KALI_MCP@ (labenv.py kali_mcp_unit) and installs it into
+# ~/.config/systemd/user/. Started on demand by kali-vm start and webui (lib/labenv.sh
+# start_tool_server), not at login: nothing needs it before one of those runs.
+[Unit]
+Description=Kali MCP tool server (Loki)
+
+[Service]
+ExecStart=/usr/bin/env python3 "@KALI_MCP@"
+# Self-heals a stray kill or crash. kali-vm stop leaves it up on purpose (each call reports the VM
+# unreachable instead), so the restart policy never fights an intended stop.
+Restart=on-failure
+RestartSec=2

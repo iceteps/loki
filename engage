@@ -1,0 +1,486 @@
+#!/usr/bin/env python3
+"""engage — the thin engagement orchestrator for the lab.
+
+Runs each objective as a FRESH goose session against a role recipe
+(goose-profiles/), in the ai-agent container, sharing the findings store across
+sessions. It does no offensive work itself: it builds a handoff, launches
+`goose run --recipe <role> --params objective=<handoff>`, captures the transcript, and marks
+the objective done or blocked by the session's exit code.
+
+Objective queue: ~/ai-workspace/<slug>/plan/objectives.jsonl (one JSON object per
+line). <slug> is the scope file's engagement, the same slug the findings store
+uses, so a role session's kg_add/kg_query land in the right engagement.
+
+Safety: by default a dispatched session inherits the agent's GOOSE_MODE (approve —
+it asks before each tool call). `--auto` runs it with GOOSE_MODE=auto (no prompts)
+for hands-off operation; the engagement scope gate is the compensating control, so
+--auto without a scope file is refused. Nothing here bypasses the gate.
+
+Interactive work: `engage session` opens an agent you drive in the terminal —
+open-ended (`goose session`) or `--role <recipe>` — on the lab.env model, or `--model
+venice-tee` through the Venice proxy. It stays interactive, so the agent can stop
+and ask you for data or a decision in any mode; `--mode` sets only tool approval
+(smart_approve by default: writes/destructive ask, reads run; approve asks every
+tool; auto asks nothing and so needs a scope file, like `run --auto`).
+
+Paths mirror kali-mcp.py (CONFIG/DATA/ENGAGEMENTS/SCOPE_FILE); see .claude/FILEMAP.md.
+"""
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import findings_store  # noqa: E402
+import labenv  # noqa: E402
+import scope_gate  # noqa: E402
+
+CONFIG = Path.home() / ".config/labtools"
+DATA = Path.home() / ".local/share/kali-vm"
+ENGAGEMENTS = DATA / "engagements"
+SCOPE_FILE = CONFIG / "engagement-scope.json"
+# Host side of the ai-agent container's /workspace mount (see the container's mounts).
+WORKSPACE = Path.home() / "ai-workspace"
+# The command that reaches goose in the agent container. Overridable for tests; --auto
+# inserts GOOSE_MODE=auto so the dispatched session runs its tools without prompting.
+GOOSE = os.environ.get("ENGAGE_GOOSE", "podman exec ai-agent goose")
+GOOSE_AUTO = os.environ.get("ENGAGE_GOOSE_AUTO", "podman exec -e GOOSE_MODE=auto ai-agent goose")
+# `engage session` hands the terminal to an INTERACTIVE goose; the base adds -it. A session
+# stays interactive in every mode, so the agent can pause and ask the operator for data or a
+# decision; --mode only sets how much TOOL approval it asks for (below). Overridable for tests.
+GOOSE_SESSION = os.environ.get("ENGAGE_GOOSE_SESSION", "podman exec -it ai-agent goose")
+# Permission modes offered for a session (goose also has `chat`, omitted: a tools-off agent
+# cannot drive the lab). approve = every tool asks; smart_approve = only writes/destructive ask,
+# reads run; auto = none (so it needs a scope file, exactly like `run --auto`).
+SESSION_MODES = ("approve", "smart_approve", "auto")
+DEFAULT_SESSION_MODE = "smart_approve"
+DEFAULT_MAX_TURNS = 40
+STATUSES = ("ready", "running", "done", "truncated", "blocked")
+# goose prints this line and EXITS 0 when it hits --max-turns: the cap is on turns taken
+# "without asking for user input to continue", so reaching it is a PAUSE, not task success.
+# dispatch reads it back from the transcript and marks such a run `truncated`, never `done`
+# (standing rule: a non-completion is never reported as success). Verified against goose
+# 1.47.0; if goose changes the wording this reverts to `done`, which the regression test
+# (test_kali_mcp.py, pins this exact sentence) turns into a RED test rather than a silent lie.
+GOOSE_MAXTURNS_MARK = "reached the maximum number of actions I can do without user input"
+# Models engage can dispatch. The default is lab.env's MODEL_NAME, the ai-agent container's built-in
+# provider (create-agent). venice-tee routes the session through the LiteLLM Venice proxy instead — a
+# deliberate per-run choice, never a fallback (see decisions.md). The scope gate (kali-mcp.py) applies either way.
+DEFAULT_MODEL = labenv.load()["MODEL_NAME"]
+VENICE_MODEL = "venice-tee"
+LITELLM_KEY = CONFIG / "litellm-key"
+# The ai-agent container reaches host loopback at this gateway address (as its goose already does for
+# llama :8080 and kali :8090); the proxy is published on host 127.0.0.1:4000.
+PROXY_IN_CONTAINER = "http://169.254.1.1:4000"
+
+
+def roles():
+    """Role names = the installed recipe stems, so engage never drifts from goose-profiles/."""
+    profiles = Path(__file__).resolve().parent / "goose-profiles"
+    return sorted(p.stem for p in profiles.glob("*.yaml"))
+
+
+def engagement_slug():
+    """The scope file's engagement slug, as the findings store derives it. None = unreadable file."""
+    scope = scope_gate.load_scope(SCOPE_FILE)
+    name = "" if scope is None else scope.engagement_name
+    if name is None:  # unreadable scope file: refuse rather than guess the engagement
+        raise findings_store.StoreError(f"cannot read {SCOPE_FILE}; fix or remove it")
+    return findings_store.engagement_slug(name), scope
+
+
+def in_scope_targets(scope):
+    if scope is None or not scope.configured or not scope.in_scope:
+        return []
+    return [r.pattern for r in scope.in_scope]
+
+
+def plan_dir(slug):
+    return WORKSPACE / slug / "plan"
+
+
+def objectives_path(slug):
+    return plan_dir(slug) / "objectives.jsonl"
+
+
+def load_objectives(slug):
+    path = objectives_path(slug)
+    if not path.is_file():
+        return []
+    out = []
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError as e:
+            raise findings_store.StoreError(
+                f"{path} is corrupt ({e}); fix it or run `engage reset --yes`")
+    return out
+
+
+def save_objectives(slug, objs):
+    path = objectives_path(slug)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Write-then-replace: a crash mid-write must not truncate the queue to nothing.
+    tmp = path.with_suffix(".jsonl.tmp")
+    tmp.write_text("".join(json.dumps(o) + "\n" for o in objs))
+    os.replace(tmp, path)
+
+
+def next_id(objs):
+    n = 1 + max((int(o["id"].split("-")[1]) for o in objs if o.get("id", "").startswith("OBJ-")), default=0)
+    return f"OBJ-{n:03d}"
+
+
+def build_handoff(slug, scope, obj, prior):
+    if scope is None or not scope.configured:
+        targets = "(no scope file — gate is OFF)"
+    elif not scope.in_scope:
+        targets = "(scope file present, no in-scope allowlist — only the default deny checks apply)"
+    else:
+        targets = ", ".join(in_scope_targets(scope))
+    lines = [
+        f'You are running the {obj["role"]} role for engagement "{slug}".',
+        f"Authorized in-scope targets: {targets}.",
+        f"Workspace: /workspace/{slug}/ (recon/, exploit/, findings/evidence/, plan/).",
+        "Read the findings store first with kg_query, and record results with kg_add; "
+        "a finding's evidence is kali_run ids.",
+    ]
+    if prior:
+        done = "; ".join(f'{p["id"]} {p["role"]} {p["status"]}' for p in prior)
+        lines.append(f"Earlier objectives this engagement: {done}.")
+    lines.append("")
+    lines.append("Objective:")
+    lines.append(obj["objective"])
+    return "\n".join(lines)
+
+
+def model_env(model):
+    """Env overrides that point a dispatched goose session at a non-default model.
+
+    The secret (proxy key) travels only via the environment, never argv — the `-e NAME`
+    (name-only) flags added in dispatch ferry these values across the podman exec boundary
+    without putting them in the logged command or `ps`, the same discipline as the kali token.
+    """
+    if model == DEFAULT_MODEL:
+        return {}
+    if not LITELLM_KEY.exists():
+        raise findings_store.StoreError(
+            f"--model {VENICE_MODEL} needs the proxy key at {LITELLM_KEY}; run ./create-litellm first")
+    # OPENAI_BASE_PATH too: create-agent derives the container's path from MODEL_URL, which need not be
+    # /v1 (labenv.goose_endpoint; COUPLING, see .claude/FILEMAP.md).
+    return {"OPENAI_HOST": PROXY_IN_CONTAINER, "OPENAI_BASE_PATH": "v1/chat/completions", "GOOSE_MODEL": VENICE_MODEL,
+            "OPENAI_API_KEY": LITELLM_KEY.read_text().strip()}
+
+
+def ferry_env(base, overrides):
+    """Split a goose launch `base` into argv and, for a real `podman exec`, insert an
+    `-e NAME` (name only) right after `exec` for each override key. The VALUES ride the
+    child environment the caller builds, never argv/ps — the same no-secret-in-argv
+    discipline as the kali token. A non-podman base (tests, a custom ENGAGE_GOOSE*) has
+    no `exec`, so nothing is inserted and it inherits the environment directly."""
+    prefix = shlex.split(base)
+    if overrides and "exec" in prefix:
+        i = prefix.index("exec") + 1
+        flags = [f for name in overrides for f in ("-e", name)]
+        prefix = prefix[:i] + flags + prefix[i:]
+    return prefix
+
+
+def hit_max_turns(log):
+    """True if the transcript shows goose stopped at its --max-turns cap (GOOSE_MAXTURNS_MARK).
+    goose exits 0 in that case, so without this check a truncated run would read as `done`."""
+    try:
+        return GOOSE_MAXTURNS_MARK in log.read_text(errors="replace")
+    except OSError:
+        return False
+
+
+def dispatch(slug, scope, obj, objs, auto, max_turns, model):
+    """Run one objective as a fresh goose session; update its record in place."""
+    # Include `truncated` alongside done/blocked: a truncated prior run still RAN, so the next
+    # role must hear about it (build_handoff renders the status verbatim -> "OBJ-001 recon
+    # truncated", flagging it as incomplete). Omitting it would silently hide a prior that the
+    # old code showed back when it mis-marked such runs `done`.
+    prior = [o for o in objs if o["status"] in ("done", "truncated", "blocked") and o["id"] != obj["id"]]
+    handoff = build_handoff(slug, scope, obj, prior)
+    sessions = plan_dir(slug) / "sessions"
+    sessions.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    log = sessions / f'{stamp}-{obj["id"]}-{obj["role"]}.log'
+    run_env = os.environ.copy()
+    overrides = model_env(model)
+    run_env.update(overrides)
+    prefix = ferry_env(GOOSE_AUTO if auto else GOOSE, overrides)
+    # goose 1.47.0 forbids --recipe with --text; a recipe's per-run input is a
+    # declared parameter. Each role recipe declares `objective` (optional, default
+    # "") and renders {{ objective | indent(2) }} in its prompt, so the handoff rides
+    # in there. The value is one argv element (newlines and '=' survive; goose splits
+    # on the first '='). goose substitutes the value into the recipe YAML THEN parses
+    # it, so the recipe uses the indent filter to keep a multiline handoff inside the
+    # `prompt: |` block scalar. Coupling: goose-profiles/*.yaml param `objective` +
+    # its indent filter. See FILEMAP.
+    argv = prefix + ["run", "--recipe", obj["role"], "--no-session",
+                     "--max-turns", str(max_turns), "--params", f"objective={handoff}"]
+    obj["status"] = "running"
+    obj["started"] = int(time.time())
+    obj["log"] = str(log.relative_to(WORKSPACE))
+    if model != DEFAULT_MODEL:
+        obj["model"] = model
+    save_objectives(slug, objs)
+    print(f'[engage] dispatch {obj["id"]} -> {obj["role"]} ({"auto" if auto else "approve"} mode, model {model})')
+    try:
+        with log.open("wb") as sink:
+            sink.write(("$ " + " ".join(shlex.quote(a) for a in argv) + "\n\n").encode())
+            sink.flush()
+            proc = subprocess.run(argv, stdout=sink, stderr=subprocess.STDOUT, env=run_env)
+    except OSError as e:
+        # The launcher itself failed (goose/podman missing, OOM). Don't strand the
+        # objective "running" or crash with a traceback: mark it blocked, recoverable.
+        obj["ended"] = int(time.time())
+        obj["status"] = "blocked"
+        obj["note"] = f"dispatch failed: {e!r}"
+        save_objectives(slug, objs)
+        print(f'[engage] {obj["id"]} blocked (dispatch failed: {e}); requeue with `engage requeue --id {obj["id"]}`')
+        return 127
+    obj["ended"] = int(time.time())
+    obj["exit"] = proc.returncode
+    # goose exits 0 both when the agent finishes AND when it hits --max-turns, so exit code
+    # alone cannot tell completion from truncation. Read the transcript for the max-turns mark
+    # and keep the two apart: a truncated run is NOT done. If the agent ever echoed goose's
+    # sentence verbatim a done run would read as truncated — a rare, SAFE error (it never turns
+    # an unfinished run into a success), so the check stays a plain substring test.
+    if proc.returncode == 0 and hit_max_turns(log):
+        obj["status"] = "truncated"
+        obj["note"] = (f"hit --max-turns {max_turns}: the agent paused to ask whether to "
+                       f'continue (not finished). Re-run with a higher --max-turns, or '
+                       f'`engage requeue --id {obj["id"]}`.')
+    elif proc.returncode == 0:
+        obj["status"] = "done"
+        obj["note"] = "session exit 0"
+    else:
+        obj["status"] = "blocked"
+        obj["note"] = f"session exit {proc.returncode}"
+    save_objectives(slug, objs)
+    print(f'[engage] {obj["id"]} {obj["status"]} (exit {proc.returncode}); log: {obj["log"]}')
+    return proc.returncode
+
+
+def cmd_add(args):
+    slug, _ = engagement_slug()
+    if args.role not in roles():
+        raise SystemExit(f"unknown role {args.role!r}; one of: {', '.join(roles())}")
+    objs = load_objectives(slug)
+    obj = {"id": next_id(objs), "role": args.role, "objective": args.objective,
+           "status": "ready", "created": int(time.time())}
+    objs.append(obj)
+    save_objectives(slug, objs)
+    print(f'[engage] added {obj["id"]} -> {args.role} for engagement "{slug}"')
+
+
+def cmd_list(args):
+    slug, _ = engagement_slug()
+    objs = load_objectives(slug)
+    if not objs:
+        print(f'no objectives for engagement "{slug}"')
+        return
+    print(f'engagement "{slug}":')
+    for o in objs:
+        # Only a blocked run's non-zero exit is worth showing; `done`/`truncated` are exit 0,
+        # so `(exit 0)` next to them would be noise (and misleading next to `truncated`).
+        extra = f' (exit {o["exit"]})' if o.get("status") == "blocked" else ""
+        print(f'  {o["id"]}  {o["status"]:<9} {o["role"]:<18} {o["objective"][:60]}{extra}')
+
+
+def cmd_run(args):
+    slug, scope = engagement_slug()
+    if args.auto and (scope is None or not scope.configured or not scope.in_scope):
+        raise SystemExit(
+            "--auto refused: it removes per-tool approval, so it needs a scope file WITH an "
+            "in_scope allowlist (an empty allowlist lets the gate pass any non-sensitive target). "
+            f"Add in_scope targets to {SCOPE_FILE}, or run without --auto (approve mode).")
+    objs = load_objectives(slug)
+    ready = [o for o in objs if o["status"] == "ready"]
+    if args.id:
+        ready = [o for o in objs if o["id"] == args.id]
+        if not ready:
+            raise SystemExit(f"{args.id} not found in engagement {slug!r}")
+        if ready[0]["status"] != "ready":
+            raise SystemExit(f'{args.id} is {ready[0]["status"]}, not ready')
+    elif not args.all:
+        ready = ready[:1]
+    if not ready:
+        print(f'no ready objectives for engagement "{slug}"')
+        return
+    for obj in ready:
+        dispatch(slug, scope, obj, objs, args.auto, args.max_turns, args.model)
+
+
+def session_argv(model, role, mode, max_turns=None, name=None, resume=False):
+    """Build (argv, env-overrides) for an INTERACTIVE goose session.
+
+    Open-ended -> `goose session`, which loads the default profile extensions (the
+    kali tools, the findings store, the shell). A role -> `goose run --recipe <role>
+    --interactive`, because `goose session` has no --recipe; `run -s` renders the role
+    recipe then stays interactive. GOOSE_MODE rides the overrides, so a venice session
+    ferries it by name alongside the proxy key; it sets tool approval only (approve /
+    smart_approve / auto), never whether the agent may stop to ask the operator."""
+    overrides = dict(model_env(model))
+    overrides["GOOSE_MODE"] = mode
+    prefix = ferry_env(GOOSE_SESSION, overrides)
+    sub = ["run", "--recipe", role, "--interactive"] if role else ["session"]
+    # --resume continues the prior open-ended session (goose `session -r`, optionally pinned
+    # by --name). It is refused with --role upstream (cmd_session): a role run renders a fresh
+    # recipe each time, so there is no prior run state to resume. See cmd_session.
+    if resume and not role:
+        sub += ["--resume"]
+    if max_turns is not None:
+        sub += ["--max-turns", str(max_turns)]
+    if name:
+        sub += ["--name", name]
+    return prefix + sub, overrides
+
+
+def cmd_session(args):
+    slug, scope = engagement_slug()
+    if args.role and args.role not in roles():
+        raise SystemExit(f"unknown role {args.role!r}; one of: {', '.join(roles())}")
+    if args.resume and args.role:
+        raise SystemExit(
+            "--resume is for an open-ended session, not --role: a role renders a fresh recipe "
+            "each run, so there is no prior session state to continue. Drop --role to resume the "
+            "open-ended session, or start the role fresh.")
+    scoped = scope is not None and scope.configured and bool(scope.in_scope)
+    if args.mode == "auto" and not scoped:
+        raise SystemExit(
+            "--mode auto refused: it removes per-tool approval, so it needs a scope file "
+            f"WITH an in_scope allowlist. Add in_scope targets to {SCOPE_FILE}, or use "
+            "--mode smart_approve (asks before writes/destructive) or --mode approve.")
+    argv, overrides = session_argv(args.model, args.role, args.mode, args.max_turns,
+                                   args.name, args.resume)
+    run_env = os.environ.copy()
+    run_env.update(overrides)
+    shape = f"role {args.role}" if args.role else "open-ended"
+    # Three-way, mirroring build_handoff: a configured-but-empty scope is NOT "off" —
+    # its default deny checks (sensitive TLD, forbidden dests, out_of_scope) still refuse.
+    if scoped:
+        gate = "armed (in-scope allowlist)"
+    elif scope is not None and scope.configured:
+        gate = "on, deny-checks only (no in-scope allowlist)"
+    else:
+        gate = "OFF (no scope file)"
+    print(f'[engage] interactive session: {shape}, model {args.model}, mode {args.mode}, '
+          f'engagement "{slug}", scope gate {gate}.')
+    print("[engage] you drive it; it asks per --mode and can pause to ask you for input. "
+          "Exit with Ctrl-D or /exit.")
+    sys.stdout.flush()
+    try:
+        rc = subprocess.run(argv, env=run_env).returncode
+    except OSError as e:
+        raise SystemExit(f"engage: could not start the session ({e}); is the ai-agent "
+                         "container up? (kali-vm start, or podman start ai-agent)")
+    # An interactive session's exit code is not a task verdict (the operator drove it), so
+    # report it plainly and point at where the work landed; don't call it done or failed.
+    if args.role:
+        cont = "start the role fresh to continue"
+    else:
+        cont = "resume it with `engage session --resume" + (f" --name {args.name}" if args.name else "") + "`"
+    print(f'[engage] session ended (exit {rc}). Findings are in the store for engagement '
+          f'"{slug}" (kg_query); {cont}.')
+    return rc
+
+
+def cmd_requeue(args):
+    slug, _ = engagement_slug()
+    objs = load_objectives(slug)
+    match = [o for o in objs if o["id"] == args.id]
+    if not match:
+        raise SystemExit(f"{args.id} not found in engagement {slug!r}")
+    obj = match[0]
+    if obj["status"] == "ready":
+        print(f"{args.id} is already ready")
+        return
+    for k in ("started", "ended", "exit", "note", "log"):
+        obj.pop(k, None)
+    obj["status"] = "ready"
+    save_objectives(slug, objs)
+    print(f"[engage] {args.id} requeued (ready)")
+
+
+def cmd_reset(args):
+    slug, _ = engagement_slug()
+    path = objectives_path(slug)
+    sessions = plan_dir(slug) / "sessions"
+    if not args.yes:
+        raise SystemExit(f"this clears {path} and {sessions} (NOT the findings store). "
+                         f"Re-run with --yes to confirm.")
+    for f in sorted(sessions.glob("*.log")) if sessions.is_dir() else []:
+        f.unlink()
+    if path.is_file():
+        path.unlink()
+    print(f'[engage] cleared the objective queue and session logs for "{slug}" '
+          f'(findings store kept; delete {ENGAGEMENTS / slug} to reset that)')
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="engage", description="thin engagement orchestrator")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    a = sub.add_parser("add", help="queue an objective for a role")
+    a.add_argument("--role", required=True, help=f"one of: {', '.join(roles())}")
+    a.add_argument("objective", help="what the role should achieve")
+    a.set_defaults(func=cmd_add)
+
+    la = sub.add_parser("list", help="show the objective queue")
+    la.set_defaults(func=cmd_list)
+
+    r = sub.add_parser("run", help="dispatch the next ready objective as a fresh session")
+    r.add_argument("--all", action="store_true", help="run every ready objective in order")
+    r.add_argument("--id", help="run one specific objective id")
+    r.add_argument("--auto", action="store_true", help="GOOSE_MODE=auto (no per-tool prompts); needs a scope file")
+    r.add_argument("--model", default=DEFAULT_MODEL, choices=[DEFAULT_MODEL, VENICE_MODEL],
+                   help=f"model for the session (default {DEFAULT_MODEL}, from lab.env); "
+                        f"{VENICE_MODEL} routes via the Venice proxy and sends the prompt to the cloud")
+    r.add_argument("--max-turns", type=int, default=DEFAULT_MAX_TURNS, help="cap on agent turns per session")
+    r.set_defaults(func=cmd_run)
+
+    se = sub.add_parser("session",
+                        help="open an interactive agent session you drive (asks per --mode)")
+    se.add_argument("--model", default=DEFAULT_MODEL, choices=[DEFAULT_MODEL, VENICE_MODEL],
+                    help=f"model (default {DEFAULT_MODEL}, from lab.env); {VENICE_MODEL} routes via the "
+                         f"Venice proxy and sends the prompt to the cloud")
+    se.add_argument("--role", help=f"start in a role recipe (one of: {', '.join(roles())}); "
+                                   "omit for an open-ended agent")
+    se.add_argument("--mode", default=DEFAULT_SESSION_MODE, choices=list(SESSION_MODES),
+                    help="tool approval: approve=every tool, smart_approve=only writes/"
+                         "destructive (default), auto=never (needs a scope file)")
+    se.add_argument("--max-turns", type=int, default=None,
+                    help="turns before the agent hands back to you (default: goose's own)")
+    se.add_argument("--name", help="name the session so you can --resume it later")
+    se.add_argument("--resume", action="store_true",
+                    help="continue the most recent (or --name) open-ended session; not with --role")
+    se.set_defaults(func=cmd_session)
+
+    rq = sub.add_parser("requeue", help="set a blocked, truncated or stranded objective back to ready")
+    rq.add_argument("--id", required=True, help="the objective id to requeue")
+    rq.set_defaults(func=cmd_requeue)
+
+    rs = sub.add_parser("reset", help="clear the objective queue and session logs (not the store)")
+    rs.add_argument("--yes", action="store_true", help="confirm")
+    rs.set_defaults(func=cmd_reset)
+
+    args = p.parse_args(argv)
+    try:
+        args.func(args)
+    except (findings_store.StoreError, OSError) as e:
+        raise SystemExit(f"engage: {e}")
+
+
+if __name__ == "__main__":
+    main()

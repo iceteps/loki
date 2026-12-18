@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# The whole bar, in the order a failure is cheapest to read. Exit 0 only when every check passes.
+set -uo pipefail
+cd "$(dirname "$(readlink -f "$0")")" || exit 1
+fail=0
+check() {
+  local name=$1
+  shift
+  if "$@"; then
+    echo "pass  $name"
+  else
+    echo "FAIL  $name (exit $?)"
+    fail=1
+  fi
+}
+syntax() {
+  local f rc=0
+  for f in agent create-agent create-litellm create-webui fetch-kali install-profiles kali-vm litellm onboard webui \
+    lib/labenv.sh .githooks/pre-commit .githooks/commit-msg; do
+    bash -n "$f" || rc=1
+  done
+  return "$rc"
+}
+check "bash syntax" syntax
+check "leak gate over the tree" tools/leak-gate --all --public
+check "role recipes call only real tools" python3 goose-profiles/check-profiles.py
+check "tool server, scope gate, findings store, engage" python3 test_kali_mcp.py
+check "lab.env, leak gate, labcheck, onboard" python3 test_loki.py
+exit "$fail"

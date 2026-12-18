@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# An interactive goose in the ai-agent container, approve-each-action. With MODEL_SWITCHER it loads
+# AGENT_PROFILE first (default fast); otherwise it uses the lab.env model as it is.
+set -euo pipefail
+# shellcheck source=lib/labenv.sh
+source "$(dirname "$(readlink -f "$0")")/lib/labenv.sh"
+switcher=$(model_switcher)
+[[ -z $switcher ]] || "$switcher" up "${AGENT_PROFILE:-fast}"
+podman start ai-agent >/dev/null || {
+  echo "agent: cannot start the ai-agent container (create it with: create-agent)" >&2
+  exit 1
+}
+rc=0
+podman exec -it ai-agent bash -lc 'goose session' || rc=$?
+[[ $rc == 0 ]] || echo "agent: goose exited with status $rc" >&2
+if model_unit_active; then
+  echo "$MODEL_UNIT is still loaded. To free the GPU: systemctl --user stop $MODEL_UNIT"
+fi
+exit "$rc"

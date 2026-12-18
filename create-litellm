@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Create the litellm container (the cloud-consult tier: fronts ONLY Venice; llama.cpp stays default).
+# Published on loopback :4000 — reachable by Open WebUI (create-webui -T 4000 -> 127.0.0.1:4000) and by
+# the ai-agent container (169.254.1.1:4000, the host-gateway address its goose already uses for :8080/:8090).
+# Needs outbound to api.venice.ai. Pinned image digest. Keys come in as podman secrets (env), never in the
+# image, the config file, or argv. Remove the old container first; recreate the secrets from the key files.
+set -euo pipefail
+# ghcr.io/berriai/litellm:main-v1.80.5-stable, pinned by digest (resolved 2026-12-16).
+image=ghcr.io/berriai/litellm@sha256:e9711f484c7c8462c028803130afef546aa54c8d2fc11120242c01bbadc12e65
+cfg="$(dirname "$(readlink -f "$0")")/litellm-config.yaml"
+
+[[ -s $cfg ]] || { echo "create-litellm: config missing: $cfg" >&2; exit 1; }
+[[ -s $HOME/.config/venice/key ]] || { echo "create-litellm: no Venice key at ~/.config/venice/key" >&2; exit 1; }
+
+# Master key gates the loopback proxy. Generated once; LiteLLM wants an sk- prefix.
+if [[ ! -s $HOME/.config/labtools/litellm-key ]]; then
+  (umask 077; mkdir -p "$HOME/.config/labtools"; printf 'sk-%s\n' "$(openssl rand -hex 32)" >"$HOME/.config/labtools/litellm-key")
+fi
+
+# Container first (a secret in use by a container cannot be removed), then refresh both secrets.
+podman rm -f litellm >/dev/null 2>&1 || true
+for s in litellm-venice-key litellm-master-key; do podman secret rm "$s" >/dev/null 2>&1 || true; done
+tr -d '\n' <"$HOME/.config/venice/key"          | podman secret create litellm-venice-key - >/dev/null
+tr -d '\n' <"$HOME/.config/labtools/litellm-key" | podman secret create litellm-master-key - >/dev/null
+
+podman create --name litellm \
+  --network=pasta \
+  -p 127.0.0.1:4000:4000 \
+  -v "$cfg:/etc/litellm/config.yaml:ro,Z" \
+  --secret source=litellm-venice-key,type=env,target=VENICE_API_KEY \
+  --secret source=litellm-master-key,type=env,target=LITELLM_MASTER_KEY \
+  "$image" \
+  --config /etc/litellm/config.yaml --host 0.0.0.0 --port 4000 >/dev/null
+echo "litellm container created"

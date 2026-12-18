@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# The leak gate on every commit: staged files and the commit identity. Wired by ./onboard
+# (git config core.hooksPath .githooks). The message is checked in commit-msg.
+exec "$(git rev-parse --show-toplevel)/tools/leak-gate" --staged --public

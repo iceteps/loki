@@ -1,0 +1,15 @@
+Loki
+Copyright 2026 The Loki authors
+
+This product includes work adapted from Decepticon (BitterSecurity/Decepticon),
+licensed under the Apache License, Version 2.0:
+
+- scope_gate.py re-implements the target normalization, matching and precedence
+  of decepticon_core.types.roe, including its trailing-dot fix, against a plain
+  shell command string. The scope file is modeled on Decepticon's roe.json.
+- test_kali_mcp.py carries a subset of Decepticon's shared roe-target-vectors.json.
+- findings_store.py adapts Decepticon's knowledge-graph and FIND-NNN finding
+  record shape (verification_status, verification_rationale, result_kind,
+  report_status, evidence).
+- goose-profiles/ follows Decepticon's agent roles; decepticon.yaml follows its
+  orchestrator role.

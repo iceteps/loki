@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""labcheck: test every link from a chat to the Kali VM, in order, and print the fix for the first failure.
+
+Read-only: it sends requests and reads state, and changes nothing, so it is safe on a running lab.
+Exit 0 when every required link passes, 1 when one fails. A link that is optional here (the Venice
+proxy when it was never created, the VM while it is off) is reported, not failed.
+"""
+
+from http.client import HTTPException
+import json
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import labenv  # noqa: E402
+
+CONFIG = Path.home() / ".config/labtools"
+TOKEN = CONFIG / "kali-mcp-token"
+PASSWORD = CONFIG / "webui-password"
+MCP = "http://127.0.0.1:8090/mcp"
+WEBUI = "http://127.0.0.1:3000"
+PROXY = "http://127.0.0.1:4000"
+TOOL_ID = "server:mcp:kali"
+HERE = labenv.LOKI_DIR
+# The recovery that fixed a tool drop where the server was healthy (docs/GUIDE.md, Troubleshooting).
+RECONNECT = f"{HERE}/setup-webui.py, then podman restart openwebui, then open a NEW chat"
+TOOLS_LIST = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+
+
+class Fail(Exception):
+    """A required link is broken. The message says what was seen; fix says what to run."""
+
+    def __init__(self, message, fix):
+        super().__init__(message)
+        self.fix = fix
+
+
+class Skip(Exception):
+    """An optional link that is not set up or not running here."""
+
+
+def http(url, payload=None, token=None, timeout=5):
+    """(status, body) for a request; status 0 when nothing answered."""
+    req = urllib.request.Request(url, data=json.dumps(payload).encode() if payload is not None else None,
+                                 headers={"Content-Type": "application/json",
+                                          "Accept": "application/json, text/event-stream"})
+    try:
+        if token:
+            req.add_header("Authorization", f"Bearer {token}")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read().decode(errors="replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode(errors="replace")
+    except (urllib.error.URLError, OSError, ValueError, HTTPException):
+        return 0, ""
+
+
+def run(*argv, stdin=None):
+    try:
+        return subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return subprocess.CompletedProcess(argv, 127, "", str(e))
+
+
+def tool_names(body):
+    """Tool names in a tools/list reply, plain JSON or one SSE data line."""
+    for chunk in [body] + [line[5:] for line in body.splitlines() if line.startswith("data:")]:
+        try:
+            return {t["name"] for t in json.loads(chunk)["result"]["tools"]}
+        except (ValueError, KeyError, TypeError):
+            continue
+    return set()
+
+
+def token():
+    try:
+        return TOKEN.read_text().strip()
+    except OSError:
+        raise Fail(f"no tool server token at {TOKEN}", f"{HERE}/onboard")
+
+
+def check_unit(env):
+    state = run("systemctl", "--user", "is-active", "kali-mcp").stdout.strip()
+    if state != "active":
+        raise Fail(f"kali-mcp unit is {state or 'unknown'}",
+                   "kali-vm start (or webui); if it keeps failing: journalctl --user -u kali-mcp -n 30")
+    return "active"
+
+
+def check_mcp_refuses(env):
+    status, _ = http(MCP, TOOLS_LIST)
+    if status != 401:
+        raise Fail(f"{MCP} without a token answered {status or 'nothing'}, expected 401",
+                   "journalctl --user -u kali-mcp -n 30; the server must refuse unauthenticated calls")
+    return "401 without a token"
+
+
+def check_mcp_tools(env):
+    status, body = http(MCP, TOOLS_LIST, token())
+    names = tool_names(body)
+    if status != 200 or "kali_run" not in names:
+        raise Fail(f"tools/list with the token: HTTP {status or 'nothing'}, tools {sorted(names) or 'none'}",
+                   "the token in ~/.config/labtools/kali-mcp-token must be the server's; systemctl --user restart kali-mcp")
+    return f"{len(names)} tools"
+
+
+def check_webui_health(env):
+    status, _ = http(WEBUI + "/health")
+    if status != 200:
+        raise Fail(f"Open WebUI /health answered {status or 'nothing'}", "webui")
+    return "healthy"
+
+
+def check_tools_from_webui(env):
+    # The container's own view of :8090, the path a chat takes. The token goes in on stdin, never argv.
+    probe = ("import json,sys,urllib.request\n"
+             "t=sys.stdin.read().strip()\n"
+             f"r=urllib.request.Request('{MCP}',data=json.dumps({TOOLS_LIST!r}).encode(),"
+             "headers={'Authorization':'Bearer '+t,'Content-Type':'application/json',"
+             "'Accept':'application/json, text/event-stream'})\n"
+             "print(urllib.request.urlopen(r,timeout=5).read().decode())\n")
+    result = run("podman", "exec", "-i", "openwebui", "python3", "-c", probe, stdin=token())
+    if result.returncode != 0 or "kali_run" not in tool_names(result.stdout):
+        raise Fail("tools/list from inside the openwebui container failed",
+                   f"the container must forward :8090: podman rm -f openwebui, then {HERE}/create-webui")
+    return "reachable from the container"
+
+
+def webui_session():
+    try:
+        password = PASSWORD.read_text().strip()
+    except OSError:
+        raise Fail(f"no WebUI password at {PASSWORD}", f"{HERE}/setup-webui.py")
+    status, body = http(WEBUI + "/api/v1/auths/signin", {"email": "admin@localhost", "password": password})
+    if status != 200:
+        raise Fail(f"WebUI sign-in answered {status or 'nothing'}", f"{HERE}/setup-webui.py")
+    return json.loads(body)["token"]
+
+
+def webui_get(path, session):
+    req = urllib.request.Request(WEBUI + path, headers={"Authorization": f"Bearer {session}"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return json.load(r)
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+
+
+def check_webui_connection(env):
+    servers = (webui_get("/api/v1/configs/tool_servers", webui_session()) or {}).get("TOOL_SERVER_CONNECTIONS") or []
+    kali = [s for s in servers if (s.get("info") or {}).get("id") == "kali"]
+    if not kali or kali[0].get("url") != MCP or not (kali[0].get("config") or {}).get("enable"):
+        raise Fail("WebUI has no enabled kali tool server at " + MCP, RECONNECT)
+    return "kali tool server enabled"
+
+
+def check_model_tools(env):
+    session = webui_session()
+    missing = []
+    for model in [env["MODEL_NAME"]] + (["venice-tee"] if (CONFIG / "litellm-key").exists() else []):
+        record = webui_get(f"/api/v1/models/model?id={model}", session) or {}
+        if TOOL_ID not in ((record.get("meta") or {}).get("toolIds") or []):
+            missing.append(model)
+    if missing:
+        raise Fail(f"model(s) without the Kali tool: {', '.join(missing)}", RECONNECT)
+    return "models carry the Kali tool"
+
+
+def check_model_server(env):
+    status, _ = http(env["MODEL_URL"].rstrip("/") + "/models", token=env["MODEL_KEY"])
+    if status != 200:
+        fix = "webui (starts it through MODEL_SWITCHER)" if has_switcher(env) else f"start your model server at {env['MODEL_URL']}"
+        raise Fail(f"model server {env['MODEL_URL']} answered {status or 'nothing'}", fix)
+    return env["MODEL_URL"]
+
+
+def has_switcher(env):
+    # Executable, as lib/labenv.sh model_switcher requires, so the fix line matches what webui will do.
+    return env["MODEL_SWITCHER"] != "none" and os.access(env["MODEL_SWITCHER"], os.X_OK)
+
+
+def check_proxy(env):
+    if run("podman", "container", "exists", "litellm").returncode != 0:
+        raise Skip("not created (optional Venice tier)")
+    status, _ = http(PROXY + "/health/liveliness")
+    if status != 200:
+        raise Fail(f"litellm :4000 answered {status or 'nothing'}", "litellm start; see: podman logs --tail 50 litellm")
+    return "healthy"
+
+
+def check_vm(env):
+    if run("systemctl", "--user", "is-active", "kali-vm").stdout.strip() != "active":
+        raise Skip("VM is off (kali-vm start)")
+    ssh = run("ssh", "-p", "2222", "-i", str(CONFIG / "kali_ed25519"),
+              "-o", f"UserKnownHostsFile={CONFIG / 'kali_known_hosts'}", "-o", "StrictHostKeyChecking=yes",
+              "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "kali@127.0.0.1", "true")
+    if ssh.returncode != 0:
+        raise Fail("VM is running but SSH does not answer", "kali-vm stop; kali-vm start")
+    return "SSH answers"
+
+
+# Order is the path a chat takes, so the first failure is the one to fix.
+CHECKS = [
+    ("model server", check_model_server),
+    ("tool server unit", check_unit),
+    ("tool server refuses without token", check_mcp_refuses),
+    ("tool server lists tools", check_mcp_tools),
+    ("Open WebUI", check_webui_health),
+    ("tool server from inside WebUI", check_tools_from_webui),
+    ("WebUI tool connection", check_webui_connection),
+    ("models carry the Kali tool", check_model_tools),
+    ("Venice proxy", check_proxy),
+    ("Kali VM", check_vm),
+]
+
+
+def main(checks=CHECKS, env=None, out=print):
+    env = env or labenv.load()
+    first = None
+    for name, check in checks:
+        try:
+            out(f"ok    {name}: {check(env)}")
+        except Skip as e:
+            out(f"skip  {name}: {e}")
+        except Fail as e:
+            out(f"FAIL  {name}: {e}")
+            first = first or e
+        except Exception as e:  # a check must report, never stop the walk
+            out(f"FAIL  {name}: labcheck error: {e!r}")
+            first = first or Fail(str(e), f"labcheck could not run this check ({type(e).__name__}); see the line above")
+    if first:
+        out(f"\nfix the first failure: {first.fix}")
+        return 1
+    out("\nall links pass")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

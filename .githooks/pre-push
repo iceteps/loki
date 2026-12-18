@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# The leak gate on every commit about to be pushed: identity, message and files. The backstop for
+# what the commit hooks never see (cherry-picks, rebases, --no-verify).
+gate="$(git rev-parse --show-toplevel)/tools/leak-gate"
+zero=0000000000000000000000000000000000000000
+while read -r local_ref local_sha remote_ref remote_sha; do
+  # The ref names are published too (a branch or lightweight tag name), deletions included.
+  printf '%s\n%s\n' "$local_ref" "$remote_ref" | "$gate" --public --msg /dev/stdin || exit 1
+  [[ $local_sha == "$zero" ]] && continue
+  # An annotated tag carries its own message and tagger, which rev-list peels away: check them too.
+  if [[ $(git cat-file -t "$local_sha") == tag ]]; then
+    tag=$(mktemp)
+    git cat-file tag "$local_sha" >"$tag"
+    "$gate" --public --tag "$tag" || { rm -f "$tag"; exit 1; }
+    rm -f "$tag"
+  fi
+  # A remote tip this clone never fetched cannot bound a range: check everything not on that remote.
+  if [[ $remote_sha == "$zero" ]] || ! git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
+    range=("$local_sha" --not "--remotes=$1")
+  else
+    range=("$remote_sha..$local_sha")
+  fi
+  # Fail closed: a rev-list that cannot run must stop the push, never pass an empty list.
+  list=$(git rev-list "${range[@]}") || exit 1
+  [[ -z $list ]] && continue
+  mapfile -t shas <<<"$list"
+  "$gate" --public --commits "${shas[@]}" || exit 1
+done

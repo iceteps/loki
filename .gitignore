@@ -1,0 +1,7 @@
+__pycache__/
+# Machine settings; may hold a model key. lab.env.example is the committed template.
+lab.env*
+!lab.env.example
+# Working notes stay out of the public repo.
+plans/
+.claude/scheduled_tasks.lock

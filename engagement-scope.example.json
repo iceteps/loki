@@ -1,0 +1,14 @@
+{
+  "_comment": "Example engagement scope for the lab's RoE gate (scope_gate.py). Copy to ~/.config/labtools/engagement-scope.json to ARM the gate; delete that file to disarm it (gate off). Loaded fresh on every kali_run, so edits take effect without restarting the tool server. Entries may be plain strings or {\"target\": ..., \"type\": ...}. A wildcard grants neither its apex nor deeper labels (*.x.com matches a.x.com, not x.com or a.b.x.com). The gate parses targets out of the shell command; it is defense-in-depth over the VM network isolation, not a sandbox -- see scope_gate.py for what it deliberately does and does not catch.",
+  "engagement_name": "juice-lab",
+  "in_scope": [
+    {"target": "juice-shop", "type": "host", "notes": "OWASP Juice Shop container hostname on the lab net"},
+    {"target": "172.19.0.5", "type": "ip", "notes": "Juice Shop container IP"}
+  ],
+  "out_of_scope": [
+    {"target": "10.0.0.0/8", "notes": "no RFC1918 beyond the lab net"},
+    {"target": "192.168.0.0/16", "notes": "no home LAN"}
+  ],
+  "allow_sensitive_tlds": false,
+  "allow_cloud_metadata": false
+}

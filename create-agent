@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Build the agent image and create the ai-agent container: goose with the lab's tools, on the lab.env model.
+# Remove the old container first (podman rm -f ai-agent). The model comes from lab.env as container env,
+# which overrides goose's config; that config is written only when absent: it holds the tool server token
+# and may carry your own edits, so it is never overwritten.
+set -euo pipefail
+# shellcheck source=lib/labenv.sh
+source "$(dirname "$(readlink -f "$0")")/lib/labenv.sh"
+image=localhost/ai-agent:loki
+goose="$HOME/.local/share/ai-agent/goose"
+wordlists="$HOME/.local/share/ai-agent/wordlists"
+token="$HOME/.config/labtools/kali-mcp-token"
+
+die() { echo "create-agent: $*" >&2; exit 1; }
+[[ -s $token ]] || die "no tool server token at $token: run $LOKI_DIR/onboard"
+podman container exists ai-agent && die "ai-agent exists; remove it first: podman rm -f ai-agent"
+
+# Unpinned upstream installers run inside this build (goose, nuclei, uv); see README, Limits.
+podman image exists "$image" || podman build -t "$image" -f "$LOKI_DIR/agent-image/Containerfile" "$LOKI_DIR/agent-image"
+
+mkdir -p "$goose" "$HOME/ai-workspace"
+[[ -e $goose/.goosehints ]] || cp "$LOKI_DIR/agent-image/goosehints" "$goose/.goosehints"
+[[ -e $goose/config.yaml ]] || (umask 077 && python3 "$LOKI_DIR/labenv.py" goose-config "$token" >"$goose/config.yaml")
+
+# The key rides a podman secret, never this container's arguments.
+podman secret rm ai-agent-model-key >/dev/null 2>&1 || true
+printf '%s' "$MODEL_KEY" | podman secret create ai-agent-model-key - >/dev/null
+read -r openai_host openai_path < <(python3 "$LOKI_DIR/labenv.py" goose-endpoint)
+
+mounts=(-v "$HOME/ai-workspace:/workspace:Z" -v "$goose:/home/ubuntu/.config/goose:Z" -v "$LOKI_DIR/agent-image/skills:/opt/skills:ro")
+[[ -d $wordlists ]] && mounts+=(-v "$wordlists:/usr/share/wordlists:ro")
+# --map-host-loopback: the container reaches the host's loopback services (model, :8090, :4000) at 169.254.1.1.
+podman create --name ai-agent --restart=unless-stopped --userns=keep-id \
+  --network=pasta:--map-host-loopback,169.254.1.1 \
+  -e GOOSE_PROVIDER=openai -e "GOOSE_MODEL=$MODEL_NAME" \
+  -e "OPENAI_HOST=$openai_host" -e "OPENAI_BASE_PATH=$openai_path" \
+  --secret source=ai-agent-model-key,type=env,target=OPENAI_API_KEY \
+  -e "GOOSE_CONTEXT_LIMIT=$MODEL_CONTEXT" \
+  "${mounts[@]}" -w /workspace "$image" >/dev/null
+echo "ai-agent container created; start it with: podman start ai-agent"

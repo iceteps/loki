@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# Set Loki up on this machine, or bring a setup up to date. Every step checks first and skips what is
+# already done, so it is safe to re-run. --dry-run prints each step and what it would do, and changes nothing.
+set -euo pipefail
+# shellcheck source=lib/labenv.sh
+source "$(dirname "$(readlink -f "$0")")/lib/labenv.sh"
+
+case ${1:-} in
+  "") dry=0 ;;
+  --dry-run) dry=1 ;;
+  *) echo "Usage: onboard [--dry-run]" >&2; exit 2 ;;
+esac
+
+config="$HOME/.config/labtools"
+token="$config/kali-mcp-token"
+venice_key="$HOME/.config/venice/key"
+unit_dir="$HOME/.config/systemd/user"
+bin="$HOME/.local/bin"
+image_done="$HOME/.local/share/kali-vm/image/DONE"
+# fetch-kali writes its pinned checksum into DONE, so a changed pin reads as not downloaded.
+image_sha=$(sed -n 's/^sha=//p' "$LOKI_DIR/fetch-kali")
+base_ready="$HOME/.local/share/kali-vm/base.qcow2.ready"
+
+step() { printf '\n== %s\n' "$*"; }
+done_() { echo "  already done: $*"; }
+note() { echo "  note: $*"; }
+# Runs a command, or in a dry run only says what it would run.
+act() {
+  if ((dry)); then
+    printf '  would run:'
+    printf ' %q' "$@"
+    echo
+  else
+    echo "  running: $*"
+    "$@"
+  fi
+}
+container_exists() { podman container exists "$1" 2>/dev/null; }
+# Steps that need a umask or a redirect, as functions so act can run or describe them.
+make_token() { (umask 077 && mkdir -p "$config" && openssl rand -hex 32 >"$token"); }
+install_unit() { mkdir -p "$unit_dir" && python3 "$LOKI_DIR/labenv.py" kali-mcp-unit >"$unit_dir/kali-mcp.service"; }
+
+step "Packages"
+missing=()
+for tool in podman python3 curl openssl ssh ssh-keygen git systemctl systemd-run \
+  qemu-system-x86_64 qemu-img xorriso passt; do
+  command -v "$tool" >/dev/null || missing+=("$tool")
+done
+if ((${#missing[@]})); then
+  echo "  missing: ${missing[*]}"
+  echo "  Arch: pacman -S podman python openssh openssl git qemu-base libisoburn passt"
+  echo "  Debian/Ubuntu: apt install podman python3 openssh-client openssl git qemu-system-x86 qemu-utils xorriso passt"
+  ((dry)) || exit 1
+else
+  done_ "every required command is installed"
+fi
+
+step "Leak gate on this repo's commits"
+if [[ $(git -C "$LOKI_DIR" rev-parse --show-toplevel 2>/dev/null) != "$LOKI_DIR" ]]; then
+  note "not a git checkout (an archive download?), so there is no commit to guard"
+elif [[ $(git -C "$LOKI_DIR" config core.hooksPath 2>/dev/null) == .githooks ]]; then
+  done_ "core.hooksPath is .githooks"
+else
+  act git -C "$LOKI_DIR" config core.hooksPath .githooks
+fi
+[[ -n ${LOKI_DENYLIST:-} || -f $LOKI_DIR/../private/leak-denylist.txt || -f $config/leak-denylist.txt ]] ||
+  note "committing here needs a denylist of your personal strings: $config/leak-denylist.txt (empty means none)"
+
+step "Settings (lab.env)"
+if [[ -e $LOKI_DIR/lab.env ]]; then
+  done_ "$LOKI_DIR/lab.env"
+else
+  act install -m 600 "$LOKI_DIR/lab.env.example" "$LOKI_DIR/lab.env"
+  note "model server: $MODEL_URL ($MODEL_NAME); edit lab.env to use another"
+fi
+
+step "Secrets folder and tool server token"
+if [[ -s $token ]]; then
+  done_ "$token"
+else
+  if ((dry)); then echo "  would write: $token (openssl rand -hex 32, mode 600)"; else make_token; fi
+fi
+
+step "Optional Venice cloud key"
+if [[ -s $venice_key ]]; then
+  done_ "$venice_key"
+elif ((dry)); then
+  echo "  would ask for a Venice API key (Enter skips; the cloud tier stays off)"
+elif [[ -t 0 ]]; then
+  read -rsp "  Venice API key (Enter to skip): " key
+  echo
+  if [[ -n $key ]]; then
+    (umask 077 && mkdir -p "${venice_key%/*}" && printf '%s\n' "$key" >"$venice_key")
+    echo "  saved to $venice_key"
+  else
+    echo "  skipped: the cloud tier stays off"
+  fi
+  unset key
+else
+  echo "  skipped (no terminal): the cloud tier stays off"
+fi
+
+step "Kali base image"
+if [[ $(cat "$image_done" 2>/dev/null) == "$image_sha" ]]; then
+  done_ "downloaded and checksum verified"
+elif systemctl --user is-active --quiet dl-kali; then
+  done_ "downloading now: journalctl --user -fu dl-kali"
+else
+  ((dry)) || systemctl --user reset-failed dl-kali 2>/dev/null || true
+  act systemd-run --user --unit=dl-kali --description='Kali image download' "$LOKI_DIR/fetch-kali"
+  note "a large download that survives a closed terminal; follow it: journalctl --user -fu dl-kali"
+fi
+
+step "Containers"
+if container_exists ai-agent; then done_ "ai-agent"; else act "$LOKI_DIR/create-agent"; fi
+if container_exists openwebui; then done_ "openwebui"; else act "$LOKI_DIR/create-webui"; fi
+if container_exists litellm; then
+  done_ "litellm"
+elif [[ -s $venice_key ]] || ((dry)); then
+  act "$LOKI_DIR/create-litellm"
+  ((dry)) && note "only when a Venice key exists"
+else
+  note "no Venice key, so no litellm proxy"
+fi
+
+step "Tool server unit (kali-mcp)"
+rendered=$(python3 "$LOKI_DIR/labenv.py" kali-mcp-unit)
+if [[ $(systemctl --user show -p Transient --value kali-mcp 2>/dev/null) == yes ]]; then
+  # An older setup runs it as a transient unit; installing a unit file of the same name under it is refused.
+  echo "  a transient kali-mcp unit is running (an older setup). Stop it first, then re-run:"
+  echo "    systemctl --user stop kali-mcp"
+  ((dry)) || exit 1
+elif [[ -f $unit_dir/kali-mcp.service && $(<"$unit_dir/kali-mcp.service") == "$rendered" ]]; then
+  done_ "$unit_dir/kali-mcp.service"
+else
+  if ((dry)); then echo "  would write: $unit_dir/kali-mcp.service (from units/kali-mcp.service.in)"; else install_unit; fi
+  act systemctl --user daemon-reload
+fi
+if ! systemctl --user is-active --quiet kali-mcp; then
+  # webui and kali-vm start it on demand too; started here so the health check below can reach it.
+  act systemctl --user start kali-mcp
+fi
+
+step "Role recipes"
+act "$LOKI_DIR/install-profiles"
+
+step "Commands in $bin"
+[[ -d $bin ]] || act mkdir -p "$bin"
+for tool in kali-vm webui engage litellm labcheck agent create-agent; do
+  link="$bin/$tool"
+  if [[ $(readlink -f "$link" 2>/dev/null) == "$LOKI_DIR/$tool" ]]; then
+    done_ "$tool"
+  elif [[ -e $link || -L $link ]]; then
+    note "$link exists and is not this repo's; left alone"
+  else
+    act ln -s "$LOKI_DIR/$tool" "$link"
+  fi
+done
+
+step "Open WebUI settings"
+act podman start openwebui
+if ((dry)); then
+  echo "  would wait for $LOKI_DIR/webui's health URL, then run: $LOKI_DIR/setup-webui.py"
+else
+  for ((i = 0; i < 180; i++)); do
+    curl -fsS --max-time 2 http://127.0.0.1:3000/health >/dev/null 2>&1 && break
+    sleep 1
+  done
+  act "$LOKI_DIR/setup-webui.py"
+fi
+
+step "Kali VM"
+if [[ -e $base_ready ]]; then
+  done_ "provisioned"
+else
+  note "next, once the image is downloaded: kali-vm provision (about 15 minutes, 15 GB)"
+fi
+
+step "Health check"
+act "$LOKI_DIR/labcheck"

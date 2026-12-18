@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Copy the goose role recipes into the agent's recipe dir so `goose run --recipe <name>`
+# resolves them. Source of truth is this repo's goose-profiles/; re-run after editing a
+# profile, like setup-webui.py. The recipe dir is the host side of the container mount
+# ~/.config/goose (see the goose container's mounts); a symlink to this repo would dangle
+# inside the container because the repo path is not mounted there, so we copy. Idempotent.
+set -euo pipefail
+src="$(cd "$(dirname "$0")/goose-profiles" && pwd)"
+dst="$HOME/.local/share/ai-agent/goose/recipes"
+mkdir -p "$dst"
+shopt -s nullglob
+count=0
+for f in "$src"/*.yaml; do
+  cp -f "$f" "$dst/$(basename "$f")"
+  count=$((count + 1))
+done
+echo "copied $count profile(s) into $dst"
+echo "list them in the agent container with: goose recipe list"

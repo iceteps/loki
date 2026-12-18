@@ -1,0 +1,439 @@
+#!/usr/bin/env bash
+# Kali VM under rootless QEMU, disposable by overlay. Online by default: internet and LAN through passt, with the
+# host's loopback services out of reach. Isolated mode has no route anywhere. SSH comes in by a loopback forward.
+set -euo pipefail
+# shellcheck source=lib/labenv.sh
+source "$(dirname "$(readlink -f "$0")")/lib/labenv.sh"
+# Runtime state keeps these homes on every machine; only the code moves with the repo.
+data="$HOME/.local/share/kali-vm"
+config="$HOME/.config/labtools"
+base="$data/base.qcow2"
+overlay="$data/lab.qcow2"
+key="$config/kali_ed25519"
+known="$config/kali_known_hosts"
+tokenfile="$config/kali-mcp-token"
+usb_list="$config/kali-usb"
+usb_rules="$config/70-kali-usb.rules"
+socket="$data/passt.socket"
+unit=kali-vm
+net_unit=kali-net
+mcp=kali-mcp
+port=2222
+# Arbitrary starting pick. Measured idle with the 30B loaded: guest uses 394 MiB, host keeps 11 GiB available.
+cpus=4
+memory=4096
+isolated_net=(-netdev "user,id=lab,restrict=on,net=10.77.0.0/24,hostfwd=tcp:127.0.0.1:$port-:22" -device virtio-net-pci,netdev=lab)
+online_net=(-netdev "stream,id=lab,server=off,addr.type=unix,addr.path=$socket" -device virtio-net-pci,netdev=lab)
+# Keepalives: without them a guest that dies mid-command leaves the script waiting forever.
+ssh_opts=(-p "$port" -i "$key" -o "UserKnownHostsFile=$known" -o BatchMode=yes -o ConnectTimeout=5
+  -o ServerAliveInterval=15 -o ServerAliveCountMax=8)
+
+die() { echo "kali-vm: $*" >&2; exit 1; }
+running() { systemctl --user is-active --quiet "$unit"; }
+vm_ssh() { ssh "${ssh_opts[@]}" -o StrictHostKeyChecking=yes kali@127.0.0.1 "$@"; }
+
+wait_ssh() {
+  local check=$1
+  for ((i = 0; i < 180; i++)); do
+    running || die "the VM stopped; see: journalctl --user -u $unit -n 30"
+    if ssh "${ssh_opts[@]}" -o "StrictHostKeyChecking=$check" kali@127.0.0.1 true 2>/dev/null; then
+      return 0
+    fi
+    sleep 2
+  done
+  die "no SSH after 6 minutes; console log: $data/console.log"
+}
+
+boot() {
+  # $1 disk, then QEMU network and drive arguments. A transient unit survives a closed terminal.
+  local disk=$1
+  shift
+  systemctl --user reset-failed "$unit" 2>/dev/null || true
+  systemd-run --user --quiet --unit="$unit" --description='Kali VM' \
+    qemu-system-x86_64 -enable-kvm -cpu host -smp "$cpus" -m "$memory" -display none \
+    -serial "file:$data/console.log" -monitor none \
+    -drive "file=$disk,if=virtio,format=qcow2,discard=unmap" "${usb_args[@]}" "$@"
+}
+
+# A controller always, so an adapter needs only a line in the list and a restart.
+usb_args=(-device qemu-xhci,id=xhci)
+has_usb_host() {
+  local devices
+  devices=$(qemu-system-x86_64 -device help 2>&1)
+  [[ $devices == *'"usb-host"'* ]]
+}
+if [[ -s $usb_list ]]; then
+  # A missing QEMU module must cost the adapter, not the whole VM's boot.
+  if has_usb_host; then
+    while read -r id; do
+      usb_args+=(-device "usb-host,bus=xhci.0,vendorid=0x${id%:*},productid=0x${id#*:}")
+    done <"$usb_list"
+  else
+    echo "kali-vm: adapters not passed through: install qemu-hw-usb-host" >&2
+  fi
+fi
+
+# --no-map-gw: unlike QEMU's default network, the guest cannot reach the host's loopback services.
+# IPv4 only: on IPv6 passt copies a host VPN's address and route. Same DNS forward as podman.
+# Its own unit, so it outlives whichever shell started it, and --one-off ends it with the VM.
+start_passt() {
+  # --one-off with no client never exits, so a VM that failed to start leaves one behind.
+  systemctl --user stop "$net_unit" 2>/dev/null || true
+  rm -f "$socket"
+  systemctl --user reset-failed "$net_unit" 2>/dev/null || true
+  systemd-run --user --quiet --unit="$net_unit" --description='Kali VM network' \
+    passt -f --one-off --no-map-gw --ipv4-only --no-dhcp-search --dns-forward 169.254.1.1 \
+    --socket "$socket" -t "127.0.0.1/$port:22" -u none
+  for ((i = 0; i < 50; i++)); do
+    [[ -S $socket ]] && return 0
+    sleep 0.1
+  done
+  die "network did not start; see: journalctl --user -u $net_unit -n 20"
+}
+
+stop_all() {
+  # One call each: naming a unit that is not loaded makes systemctl stop neither.
+  systemctl --user stop "$unit" 2>/dev/null || true
+  systemctl --user stop "$net_unit" 2>/dev/null || true
+}
+
+vm_mode() {
+  local pid argv
+  pid=$(systemctl --user show -p MainPID --value "$unit")
+  argv=$(tr '\0' ' ' <"/proc/$pid/cmdline")
+  if [[ $argv == *restrict=on* && $argv == *"hostfwd=tcp:127.0.0.1:$port-:22"* ]]; then
+    echo isolated
+  elif [[ $argv == *"stream,id=lab"* ]]; then
+    echo online
+  else
+    echo unknown
+  fi
+}
+
+stop_vm() {
+  running || {
+    stop_all
+    return 0
+  }
+  vm_ssh sudo poweroff >/dev/null 2>&1 || true
+  for ((i = 0; i < 30; i++)); do
+    running || return 0
+    sleep 2
+  done
+  stop_all
+}
+
+prepare_keys() {
+  mkdir -p "$config"
+  chmod 700 "$config"
+  [[ -s $key ]] || ssh-keygen -q -t ed25519 -N '' -C kali-vm -f "$key"
+  [[ -s $tokenfile ]] || (umask 077 && openssl rand -hex 32 >"$tokenfile")
+}
+
+# Image, then a first boot online: cloud-init adds the key and apt installs the toolset, wireless tools and firmware.
+# The cloud kernel has no Wi-Fi or USB network drivers, so it is replaced by the full one.
+cmd_provision() {
+  [[ -e $base.ready ]] && die "already provisioned: $base"
+  [[ -e $data/image/DONE ]] || die "image not downloaded yet: see systemctl --user status dl-kali"
+  running && die "the VM is running"
+  # Read-only means the install finished and only the proof boot failed: repeat just that.
+  if [[ -e $base && ! -w $base ]]; then
+    verify_base
+    return
+  fi
+  local tool
+  for tool in qemu-system-x86_64 qemu-img xorriso passt ssh-keygen openssl; do
+    command -v "$tool" >/dev/null || die "missing $tool: needs qemu-base, libisoburn, passt, openssh, openssl"
+  done
+  prepare_keys
+  local extract="$data/image/extracted" seed="$data/seed"
+  if [[ ! -e $base ]]; then
+    mkdir -p "$extract"
+    tar -xJf "$data"/image/*.tar.xz -C "$extract"
+    # Through a temporary name: an interrupted convert must not look like a finished base on the next run.
+    qemu-img convert -f raw -O qcow2 "$extract"/*.raw "$base.tmp"
+    qemu-img resize "$base.tmp" 60G
+    mv "$base.tmp" "$base"
+    rm -rf "$extract"
+  fi
+  mkdir -p "$seed"
+  printf 'instance-id: kali-lab\nlocal-hostname: kali\n' >"$seed/meta-data"
+  # Explicit, so a later boot on the restricted network comes up the same way as this one.
+  printf 'version: 2\nethernets:\n  eth0:\n    match:\n      macaddress: "52:54:00:12:34:56"\n    set-name: eth0\n    dhcp4: true\n    dhcp6: false\n' >"$seed/network-config"
+  cat >"$seed/user-data" <<EOF
+#cloud-config
+ssh_pwauth: false
+users:
+  - name: kali
+    shell: /bin/bash
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    lock_passwd: true
+    ssh_authorized_keys:
+      - $(cat "$key.pub")
+write_files:
+  - path: /etc/systemd/network/20-lab.network
+    content: |
+      [Match]
+      MACAddress=52:54:00:12:34:56
+      [Network]
+      DHCP=ipv4
+runcmd:
+  - systemctl enable --now ssh
+EOF
+  xorriso -as mkisofs -quiet -o "$data/seed.iso" -V cidata -J -r "$seed"
+  : >"$known"
+  rm -f "$overlay"
+  start_passt
+  trap stop_all EXIT
+  boot "$base" -drive "file=$data/seed.iso,if=virtio,format=raw,readonly=on" "${online_net[@]}"
+  wait_ssh accept-new
+  vm_ssh cloud-init status --wait >/dev/null || true
+  vm_ssh 'export DEBIAN_FRONTEND=noninteractive; sudo -E apt-get -o APT::Update::Error-Mode=any update && sudo -E apt-get -y install kali-linux-headless kali-tools-802-11 linux-image-amd64 firmware-realtek firmware-atheros firmware-mediatek firmware-misc-nonfree'
+  # cloud-init's network config does not survive a reboot here: 20-lab.network does, and cloud-init is done.
+  # Removing the running cloud kernel crashed the guest, so boot the full kernel first and remove it from there.
+  # A generic initramfs, because one built under the cloud kernel can miss the virtio disk driver.
+  vm_ssh 'set -e; k=$(basename /boot/vmlinuz-*+kali-amd64); k=${k#vmlinuz-}; sudo dracut --force --no-hostonly "/boot/initrd.img-$k" "$k"; sudo rm -f /boot/vmlinuz-*cloud* /boot/initrd.img-*cloud*; sudo update-grub'
+  vm_ssh sudo reboot || true
+  sleep 15
+  wait_ssh yes
+  vm_ssh 'uname -r | grep -qv cloud' || die "still on the cloud kernel"
+  vm_ssh 'export DEBIAN_FRONTEND=noninteractive; sudo -E apt-get -y purge "linux-image-*cloud*" "linux-headers-*cloud*" || true; sudo -E apt-get -y autoremove; sudo update-grub'
+  vm_ssh 'ls /boot/vmlinuz-*+kali-amd64 /boot/initrd.img-*+kali-amd64 >/dev/null'
+  vm_ssh test -s /etc/systemd/network/20-lab.network
+  vm_ssh sudo touch /etc/cloud/cloud-init.disabled
+  stop_vm
+  rm -f "$data/seed.iso"
+  chmod a-w "$base"
+  trap - EXIT
+  verify_base
+}
+
+# Ready only once a real boot on the lab network has come up and passed the isolation check.
+verify_base() {
+  trap stop_all EXIT
+  ensure_overlay
+  boot "$overlay" "${isolated_net[@]}"
+  wait_ssh yes
+  cmd_check
+  vm_ssh 'ls /lib/modules/$(uname -r)/kernel/net/mac80211 >/dev/null' || die "kernel has no Wi-Fi stack"
+  stop_vm
+  rm -f "$overlay"
+  trap - EXIT
+  touch "$base.ready"
+  echo "provisioned: $base is now read-only"
+}
+
+ensure_overlay() {
+  [[ -e $overlay ]] || qemu-img create -q -f qcow2 -F qcow2 -b "$base" "$overlay"
+}
+
+cmd_start() {
+  [[ -e $base.ready ]] || die "not provisioned yet: run kali-vm provision"
+  local mode=${1:-online}
+  [[ $mode == online || $mode == isolated ]] || die "start takes online or isolated"
+  if running; then
+    [[ $(vm_mode) == "$mode" ]] || die "running as $(vm_mode): kali-vm stop first"
+  else
+    ensure_overlay
+    if [[ $mode == online ]]; then
+      start_passt
+      boot "$overlay" "${online_net[@]}"
+    else
+      boot "$overlay" "${isolated_net[@]}"
+    fi
+  fi
+  # Also when already running: an earlier start may have failed with the VM still up.
+  wait_ssh yes
+  # Nothing in this script stops the tool server (stop_all leaves it up by design), so its
+  # Restart=on-failure never fights an intended stop; it SSHes to the VM only per call.
+  start_tool_server || die "tool server did not start"
+  for ((i = 0; i < 25; i++)); do
+    curl -s --max-time 1 -o /dev/null http://127.0.0.1:8090/mcp && break
+    sleep 0.2
+  done
+  curl -s --max-time 1 -o /dev/null http://127.0.0.1:8090/mcp ||
+    die "tool server is not answering; see: journalctl --user -u $mcp -n 30"
+  echo "Kali VM up, $mode: kali-vm ssh; tool server: 127.0.0.1:8090"
+}
+
+default_gateway() {
+  ip route show default | awk '$2 == "via" {print $3; exit}'
+}
+
+# Any one answer is enough: a single address can be down or slow without the host being offline.
+host_online() {
+  local target
+  for target in 1.1.1.1/443 8.8.8.8/443 9.9.9.9/443; do
+    timeout 5 bash -c "exec 3<>/dev/tcp/$target" 2>/dev/null && return 0
+  done
+  return 1
+}
+
+# Fails loudly if the VM can reach anything. Host side first, because a model has sudo inside the guest:
+# QEMU's real arguments and the port binding are what make the network safe. The guest probes then confirm it,
+# with a positive control so a broken probe cannot pass, and an online host so "unreachable" means something.
+cmd_check() {
+  running || die "the VM is not running"
+  local gateway listeners mode
+  mode=$(vm_mode)
+  [[ $mode != unknown ]] || die "FAIL: unknown network"
+  [[ $mode == online ]] && { check_online; return; }
+  listeners=$(ss -Hltn "sport = :$port" | awk '{print $4}')
+  [[ $listeners == "127.0.0.1:$port" ]] || die "FAIL: SSH forward is not on loopback only: $listeners"
+  echo "ok host side: isolated, forward on loopback only"
+  gateway=$(default_gateway)
+  [[ -n $gateway ]] || die "inconclusive: the host has no default gateway"
+  host_online || die "inconclusive: the host itself is offline"
+  # The lab.env model's loopback port is probed beside the usual 8080 (COUPLING, see .claude/FILEMAP.md).
+  vm_ssh bash -s -- "$gateway" "$(model_loopback_port)" <<'EOF'
+gateway=$1
+model=${2:-8080}
+fail=0
+probe() {
+  local name=$1 host=$2 port=$3
+  if timeout 4 bash -c "exec 3<>/dev/tcp/$host/$port" 2>/dev/null; then
+    echo "FAIL reachable: $name ($host:$port)"
+    fail=1
+  else
+    echo "ok unreachable: $name ($host:$port)"
+  fi
+}
+if timeout 4 bash -c "exec 3<>/dev/tcp/127.0.0.1/22" 2>/dev/null; then
+  echo "ok positive control: the probe can connect"
+else
+  echo "FAIL positive control: the probe cannot connect even locally"
+  fail=1
+fi
+probe "host via VM gateway, ssh" 10.77.0.2 22
+probe "host via VM gateway, llama.cpp" 10.77.0.2 8080
+probe "host via VM gateway, model server" 10.77.0.2 "$model"
+probe "host via VM gateway, tool server" 10.77.0.2 8090
+probe "host via VM gateway, ollama" 10.77.0.2 11434
+probe "LAN gateway" "$gateway" 80
+probe "LAN gateway dns" "$gateway" 53
+probe "internet" 1.1.1.1 443
+probe "internet" 8.8.8.8 53
+probe "host via IPv6 gateway" fec0::2 22
+probe "internet over IPv6" 2606:4700:4700::1111 443
+if timeout 6 getent hosts kali.org >/dev/null; then
+  echo "FAIL DNS resolves"
+  fail=1
+else
+  echo "ok DNS does not resolve"
+fi
+exit $fail
+EOF
+}
+
+# Online: the internet must answer and the model services must not. It never claims more than that:
+# the guest reaches the LAN, and any host service bound beyond loopback through the host's other addresses.
+check_online() {
+  local listeners gateway addresses
+  listeners=$(ss -Hltn "sport = :$port" | awk '{print $4}')
+  [[ $listeners == "127.0.0.1:$port" ]] || die "FAIL: SSH forward is not on loopback only: $listeners"
+  echo "ok host side: online, forward on loopback only"
+  gateway=$(default_gateway)
+  [[ -n $gateway ]] || die "inconclusive: the host has no default gateway"
+  # The guest holds the default-route address itself, so only the host's other addresses are a route back.
+  addresses=$(ip -4 -o addr show scope global | awk '{sub(/\/.*/, "", $4); print $4}' | grep -vxF "$(ip -4 route get 1.1.1.1 | awk '{for (i = 1; i < NF; i++) if ($i == "src") print $(i + 1)}')" || true)
+  echo "host services bound beyond loopback, reachable from the VM through the host's other addresses:"
+  ss -Hltn | awk '{print $4}' | grep -Ev '^(127\.|\[::1\])' | sort -u | sed 's/^/  note: /' || true
+  # shellcheck disable=SC2086
+  vm_ssh bash -s -- "$gateway" "$(model_loopback_port)" $addresses <<'EOF'
+gateway=$1
+model=${2:-8080}
+shift 2
+fail=0
+open() { timeout 5 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
+open 1.1.1.1 443 && echo "ok internet reachable" || { echo "FAIL internet unreachable"; fail=1; }
+timeout 8 getent hosts kali.org >/dev/null && echo "ok DNS resolves" || { echo "FAIL DNS"; fail=1; }
+for port in 8080 "$model" 8090 11434 2222; do
+  if open "$gateway" "$port"; then
+    echo "FAIL reachable: gateway port $port"
+    fail=1
+  else
+    echo "ok: gateway does not map to host loopback, port $port"
+  fi
+done
+for address in "$@"; do
+  for port in 8080 "$model" 8090 11434; do
+    if open "$address" "$port"; then
+      echo "FAIL reachable: model service at $address:$port"
+      fail=1
+    else
+      echo "ok unreachable: model service at $address:$port"
+    fi
+  done
+done
+open "$gateway" 53 && echo "note: LAN is reachable (gateway port 53)" || echo "note: gateway port 53 closed"
+exit $fail
+EOF
+}
+
+# Stored as a list for QEMU and as a udev rule that lets the logged-in user open the device.
+cmd_usb() {
+  if [[ ${1:-} == add ]]; then
+    has_usb_host || die "needs: sudo pacman -S qemu-hw-usb-host"
+    [[ ${2:-} =~ ^[0-9a-f]{4}:[0-9a-f]{4}$ ]] || die "usb add takes vendor:product from lsusb, like 0bda:8812"
+    mkdir -p "$config"
+    grep -qx "$2" "$usb_list" 2>/dev/null || echo "$2" >>"$usb_list"
+    while read -r id; do
+      echo "SUBSYSTEM==\"usb\", ATTR{idVendor}==\"${id%:*}\", ATTR{idProduct}==\"${id#*:}\", TAG+=\"uaccess\""
+    done <"$usb_list" >"$usb_rules"
+    echo "added $2. Then run, and replug the adapter:"
+    echo "  sudo install -m644 $usb_rules /etc/udev/rules.d/"
+    echo "  sudo udevadm control --reload"
+    echo "  kali-vm stop; kali-vm start"
+  else
+    echo "passed to the VM:"
+    cat "$usb_list" 2>/dev/null || echo "  none"
+    echo "on this machine:"
+    lsusb
+  fi
+}
+
+case "${1:-status}" in
+  provision) cmd_provision ;;
+  start) cmd_start "${2:-online}" ;;
+  usb)
+    shift
+    cmd_usb "$@"
+    ;;
+  stop)
+    # The tool server stays up: WebUI warns on every message without it, and a call reports the VM unreachable.
+    stop_vm
+    echo "stopped"
+    ;;
+  reset)
+    [[ -e $base.ready ]] || die "not provisioned yet: run kali-vm provision"
+    stop_vm
+    rm -f "$overlay"
+    ensure_overlay
+    echo "clean overlay created; run kali-vm start"
+    ;;
+  ssh)
+    shift
+    vm_ssh "$@"
+    ;;
+  check) cmd_check ;;
+  # Parsed, not grepped: kg_add/kg_query audit model-written JSON that can contain the same text.
+  # The record format is kali-mcp.py's audit(); see .claude/FILEMAP.md.
+  log) python3 -c 'import json, sys
+for line in sys.stdin:
+    try:
+        e = json.loads(line)
+    except ValueError:
+        continue
+    if isinstance(e, dict) and e.get("tool") == "kali_run" and "exit" in e:
+        print(line, end="")' <"$data/audit.jsonl" | tail -n "${2:-20}" ;;
+  status)
+    echo "vm: $(systemctl --user is-active "$unit" || true)"
+    running && echo "network: $(vm_mode)"
+    echo "tool server: $(systemctl --user is-active "$mcp" || true)"
+    [[ -e $base.ready ]] && echo "base: provisioned" || echo "base: not provisioned"
+    ;;
+  *)
+    echo "Usage: kali-vm [status | provision | start [online|isolated] | stop | reset | ssh [cmd] | check | usb [add id] | log [n]]" >&2
+    exit 2
+    ;;
+esac

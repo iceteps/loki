@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# The leak gate on a merge commit: pre-commit does not run for one.
+exec "$(git rev-parse --show-toplevel)/tools/leak-gate" --staged --public

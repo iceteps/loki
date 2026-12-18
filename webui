@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Open WebUI on the lab.env model server. Published on loopback only; see create-webui for what it can reach.
+set -euo pipefail
+# shellcheck source=lib/labenv.sh
+source "$(dirname "$(readlink -f "$0")")/lib/labenv.sh"
+url=http://127.0.0.1:3000
+switcher=$(model_switcher)
+
+action=${1:-start}
+case "$action" in
+  start | quick | lab | fast)
+    want=${action/start/quick}
+    # With MODEL_SWITCHER: a running model unit keeps its profile, because another client may be
+    # using it. Without it, the model server in lab.env is yours to run.
+    if [[ -z $switcher ]]; then
+      [[ $action == start ]] || echo "webui: no MODEL_SWITCHER; '$action' ignored, using $MODEL_URL" >&2
+    elif ! model_unit_active; then
+      "$switcher" up "$want"
+    elif [[ $action != start ]]; then
+      "$switcher" ensure "$want"
+    fi
+    # Up even with the VM off: the Kali tool is on by default, and without its server WebUI warns on
+    # every message. Chat itself works without it, so a missing unit only warns.
+    start_tool_server || echo "webui: Kali tool server not running; chat works, the Kali tool does not" >&2
+    # Cloud-consult proxy (Venice), best-effort: the venice-tee model needs it, but local chat does not,
+    # so a missing or unhealthy proxy only warns. llama.cpp stays the default either way.
+    if podman container exists litellm; then
+      podman start litellm >/dev/null 2>&1 || echo "webui: litellm proxy did not start; venice-tee unavailable (the default model is unaffected)" >&2
+    fi
+    podman start openwebui >/dev/null
+    for ((i = 0; i < 180; i++)); do
+      if curl -fsS --max-time 2 "$url/health" >/dev/null 2>&1; then
+        echo "Open WebUI: $url"
+        xdg-open "$url" >/dev/null 2>&1 || true
+        exit 0
+      fi
+      sleep 1
+    done
+    echo "webui: not healthy after 180 s; see: podman logs --tail 50 openwebui" >&2
+    exit 1
+    ;;
+  stop)
+    podman stop openwebui >/dev/null
+    podman stop litellm >/dev/null 2>&1 || true
+    echo "Open WebUI stopped."
+    [[ $MODEL_UNIT == none ]] || echo "To free the GPU: systemctl --user stop $MODEL_UNIT"
+    ;;
+  status)
+    echo "openwebui: $(podman inspect openwebui --format '{{.State.Status}}')"
+    echo "litellm: $(podman inspect litellm --format '{{.State.Status}}' 2>/dev/null || echo absent)"
+    if [[ -n $switcher ]]; then "$switcher" status; else echo "model: $MODEL_URL ($MODEL_NAME)"; fi
+    ;;
+  *)
+    echo "Usage: webui [start | quick | lab | fast | stop | status]" >&2
+    exit 2
+    ;;
+esac

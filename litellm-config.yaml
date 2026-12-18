@@ -1,0 +1,30 @@
+# LiteLLM proxy config — the lab's cloud-consult tier.
+#
+# Fronts ONLY Venice (the selectable cloud model). llama.cpp stays direct + default:
+# Open WebUI and goose keep their :8080 connection as the default, and reach THIS proxy
+# only when venice-tee is deliberately chosen. See .claude/FILEMAP.md and decisions.md.
+#
+# Keys are injected from the environment (podman secrets in create-litellm), NEVER baked
+# into this file: VENICE_API_KEY (from ~/.config/venice/key) and LITELLM_MASTER_KEY
+# (from ~/.config/labtools/litellm-key, gating the loopback proxy).
+#
+# venice_parameters.include_venice_system_prompt=false drops Venice's ~1536-token default
+# system prompt, so each WebUI/goose step pays for and is steered by only the role recipe,
+# not Venice's prompt (handoff acceptance #1 — PROVEN by usage.prompt_tokens through the proxy).
+model_list:
+  - model_name: venice-tee
+    litellm_params:
+      model: openai/e2ee-deepseek-v4-1-flash-1017-abliterated
+      api_base: https://api.venice.ai/api/v1
+      api_key: os.environ/VENICE_API_KEY
+      extra_body:
+        venice_parameters:
+          include_venice_system_prompt: false
+
+litellm_settings:
+  # Drop OpenAI params Venice does not accept rather than 400 the request; extra_body passes through.
+  drop_params: true
+
+general_settings:
+  # Any local page can reach loopback (same reason WEBUI_AUTH is on); the master key gates the proxy.
+  master_key: os.environ/LITELLM_MASTER_KEY

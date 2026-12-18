@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Create the openwebui container. Remove the old one first (podman rm -f openwebui); chats and settings stay in the openwebui-data volume.
+# Loopback ports it reaches: the lab.env model server's (when it is on loopback), 8090 kali-mcp, 4000 litellm.
+# It still has outbound network, including the LAN, the internet and the host's other addresses. Pinned image digest.
+set -euo pipefail
+# shellcheck source=lib/labenv.sh
+source "$(dirname "$(readlink -f "$0")")/lib/labenv.sh"
+image=ghcr.io/open-webui/open-webui@sha256:6a773e5c3a246b65cbe74ce942b294292c0e5f81c138f703d111bc162f7d7c3d
+
+ports=8090,-T,4000
+model_port=$(model_loopback_port)
+[[ -z $model_port ]] || ports="$model_port,-T,$ports"
+
+# ctxkeep is optional: mounted, and pointed at the model, only when its checkout is present.
+ctxkeep=()
+if [[ -n $(ctxkeep_dir) ]]; then
+  mkdir -p "$HOME/.local/share/ctxkeep"
+  ctxkeep=(-v "$(ctxkeep_dir):/opt/ctxkeep:ro" -v "$HOME/.local/share/ctxkeep:/ctxkeep-sessions"
+    -e CTXKEEP_HOME=/ctxkeep-sessions -e "CTXKEEP_URL=$MODEL_URL")
+fi
+
+[[ -s $HOME/.config/labtools/kali-mcp-token ]] || (umask 077 && mkdir -p "$HOME/.config/labtools" && openssl rand -hex 32 >"$HOME/.config/labtools/kali-mcp-token")
+podman secret exists openwebui-secret || openssl rand -hex 32 | podman secret create openwebui-secret - >/dev/null
+# OPENAI_API_KEY here is a placeholder: setup-webui.py stores the real MODEL_KEY through the API,
+# so a key never sits in this container's arguments.
+podman create --name openwebui \
+  --network="pasta:--no-map-gw,-T,$ports" \
+  -p 127.0.0.1:3000:3000 \
+  -v openwebui-data:/app/backend/data \
+  "${ctxkeep[@]}" \
+  --secret source=openwebui-secret,type=env,target=WEBUI_SECRET_KEY \
+  -e PORT=3000 \
+  -e WEBUI_AUTH=true \
+  -e ENABLE_OLLAMA_API=false \
+  -e OLLAMA_BASE_URL= \
+  -e "OPENAI_API_BASE_URL=$MODEL_URL" \
+  -e OPENAI_API_KEY=local \
+  -e "DEFAULT_MODELS=$MODEL_NAME" \
+  -e RAG_EMBEDDING_ENGINE= \
+  -e RAG_EMBEDDING_MODEL=sentence-transformers/all-MiniLM-L6-v2 \
+  -e OFFLINE_MODE=true \
+  -e HF_HUB_OFFLINE=1 \
+  -e "CORS_ALLOW_ORIGIN=http://localhost:3000;http://127.0.0.1:3000" \
+  -e ANONYMIZED_TELEMETRY=false \
+  -e DO_NOT_TRACK=true \
+  -e SCARF_NO_ANALYTICS=true \
+  "$image" >/dev/null
+echo "openwebui container created"
